@@ -10,6 +10,7 @@ import { askToNotify } from "../notify.js";
 import { setupProblem } from "./setup.js";
 import { go, showShortcuts } from "../app.js";
 import { readUsage, usageOf, usageNote } from "../usage.js";
+import { fixText, loadCodes, reason, showProblem, withCode } from "../problem.js";
 import { t } from "../strings.js";
 
 const SECTIONS = ["swytchcode", "agent", "approvals", "data", "device", "advanced"];
@@ -22,7 +23,7 @@ const open = (name, page = null) => { section = name; sub = page; again(); };
 /** Run an action behind a button. Its error stays on the page, above the rows. */
 const act = (out, label, run, opts = {}) => button(label, ev => busy(ev.currentTarget, async () => {
   out.textContent = "";
-  try { await run(); } catch (e) { out.textContent = e?.message ?? String(e); }
+  try { await run(); } catch (e) { showProblem(out, e); }
 }), opts);
 const guard = () => { if (S.running) throw t("settings.moveFirst"); };
 const text = (key, props = {}) => el("input", { type: "text", autocomplete: "off", spellcheck: false, ariaLabel: t(key), ...props });
@@ -37,7 +38,7 @@ export default {
     const body = el("section", { className: "setbody", ariaLabelledby: "set-title" }, el("h2", { id: "set-title" }, t(sub ? `settings.${sub}` : `settings.${section}`)),
       sub ? el("div", {}, el("button", { type: "button", className: "link quiet", onclick: () => open(section) }, t("settings.back", { name: t(`settings.${section}`) }))) : null, out);
     main.append(head(t("place.settings")), el("div", { className: "settings" }, list, body));
-    const view = await (sub === "setup" ? agentSetup(out) : sub === "log" ? appLog(out) : PAGES[section](out));
+    const view = await (sub === "setup" ? agentSetup(out) : sub === "log" ? appLog(out) : sub === "codes" ? errorCodes() : PAGES[section](out));
     if (body.isConnected) body.append(...[].concat(view));
     if (sub === "log") body.querySelector("#activity").onactivity();
   },
@@ -102,6 +103,26 @@ const statusOf = async which => {
 };
 const runs = (h, name) => !h ? chip("quiet", t("agent.unknown", { name })) : !h.installed ? chip("quiet", t("agent.notInstalled")) : h.running ? chip("ok", t("agent.running")) : chip("quiet", t("agent.stopped"));
 
+// The ChatGPT models this version was made for. Another one chosen with `hermes model` is listed too.
+const MODELS = [["gpt-6.3-astra", t("agent.modelAstra")], ["gpt-6.1-sol", t("agent.modelSol")]];
+const chatgpt = h => !!h?.signed_in && !h.gemini && !!h.model;
+/** A list whose choice is saved at once. A running Hermes reads it when it starts, so restart it. */
+function agentPick(label, options, value, save, h, name, out) {
+  const pick = el("select", { ariaLabel: label, onchange: async () => {
+    pick.disabled = true;
+    out.textContent = "";
+    try {
+      await quiet("save_agent_model", save(pick.value));
+      if (h.running) await restartHermes(); else say(t("agent.modelSaved", { name }));
+    } catch (e) { showProblem(out, e); }
+    pick.disabled = false;
+    if (!out.textContent) again();
+  } }, ...options.map(([id, text]) => el("option", { value: id, selected: id === value }, text)));
+  return pick;
+}
+const models = (h, name, out) => agentPick(t("agent.model"), MODELS.some(([id]) => id === h.model) ? MODELS : [[h.model, h.model], ...MODELS], h.model, model => ({ model }), h, name, out);
+const depth = (h, name, out) => agentPick(t("agent.thinking"), ["low", "medium", "high", "xhigh"].map(v => [v, t(`agent.thinking.${v}`)]), h.thinking, thinking => ({ thinking }), h, name, out);
+
 async function agent(out) {
   const which = S.assistant, name = AGENTS[which], setup = button(t("settings.setup"), () => open("agent", "setup"));
   if (!name) return lines(line(t("setup.agent"), t("agent.none"), t("agent.noneNote"), button(t("agent.choose"), () => open("agent", "setup"))));
@@ -111,7 +132,7 @@ async function agent(out) {
     const from = S.view;
     out.textContent = "";
     mode.disabled = true;
-    try { await changeMode(mode.value, which === "hermes" && h?.running); } catch (e) { out.textContent = String(e); }
+    try { await changeMode(mode.value, which === "hermes" && h?.running); } catch (e) { showProblem(out, e); }
     mode.disabled = false;
     if (from !== S.view && !out.textContent) again();
   } }, ...["agentic", "manual"].map(v => el("option", { value: v, selected: v === (agenticMode() ? "agentic" : "manual") }, t(`agent.mode.${v}`))));
@@ -119,7 +140,8 @@ async function agent(out) {
   return lines(
     line(t("setup.agent"), name, runs(h, name), own && h?.running ? act(out, t("agent.restart"), async () => { await restartHermes(); again(); }) : null,
       own && canStart(h) && agenticMode() ? act(out, t("agent.start"), async () => { await startHermes(); again(); }) : null, setup),
-    own ? line(t("agent.model"), modelName(h), t("agent.modelNote"), button(t(h?.gemini ? "settings.change" : "agent.addGemini"), () => h?.gemini ? open("agent", "setup") : askGeminiKey(again))) : null,
+    own ? line(t("agent.model"), chatgpt(h) ? models(h, name, out) : modelName(h), t(chatgpt(h) ? "agent.modelPlan" : "agent.modelNote"), button(t(h?.gemini ? "settings.change" : "agent.addGemini"), () => h?.gemini ? open("agent", "setup") : askGeminiKey(again))) : null,
+    own && h?.model ? line(t("agent.thinking"), depth(h, name, out), t("agent.thinkingNote")) : null,
     line(t("agent.mode"), mode),
     line(t("agent.names"), t("agent.hide"), sees, toggle(t("agent.hide"), S.privateNames, async on => {
       try { await hideNames(on); } catch (e) { out.textContent = t("agent.hideFailed"); throw e; }
@@ -195,7 +217,7 @@ async function checkUpdates(out) {
       state.textContent = "";
       say(t("update.loading"));
       try { await quiet("update_install", { drive: !!S.running }); }
-      catch (e) { throw t(String(e).includes("not paused yet") ? "update.notPaused" : "update.notInstalled"); }
+      catch (e) { throw withCode(t(reason(e).includes("not paused yet") ? "update.notPaused" : "update.notInstalled"), e); }
     },
   });
 }
@@ -209,7 +231,22 @@ async function device() {
     line(t("device.signIn"), t(d.demo ? d.relay ? "device.signInRelay" : "device.signInLink" : "device.signInHere"), d.demo && !d.relay ? t("device.signInLinkNote") : null),
     line(t("device.motion"), t("device.motionText")),
     line(t("device.keyboard"), t("shortcuts.title"), null, button(t("device.view"), showShortcuts)),
-    line(t("device.diagnostics"), t("device.diagnosticsText"), t("device.diagnosticsNote"), button(t("device.view"), () => open("device", "log"))));
+    line(t("device.diagnostics"), t("device.diagnosticsText"), t("device.diagnosticsNote"), button(t("device.view"), () => open("device", "log"))),
+    line(t("settings.codes"), t("device.codesText"), t("device.codesNote"), button(t("device.view"), () => open("device", "codes"))));
+}
+
+/** Every error code with its title and fix: the list `swytchdrive errors` prints. */
+async function errorCodes() {
+  const codes = await loadCodes();
+  const find = el("input", { type: "search", autocomplete: "off", spellcheck: false, ariaLabel: t("codes.find"), placeholder: t("codes.find") });
+  const list = el("div", { className: "plain", role: "status" });
+  const paint = () => {
+    const want = find.value.trim().toLowerCase(), hits = codes.filter(c => `${c.code} ${c.title} ${c.fix}`.toLowerCase().includes(want));
+    list.replaceChildren(hits.length ? table([t("codes.code"), t("codes.what"), t("codes.fix")], hits.map(c => [el("code", {}, c.code), c.title, { note: el("span", {}, ...fixText(c.fix)) }]), t("settings.codes")) : el("p", { className: "empty quiet" }, t("codes.none")));
+  };
+  find.oninput = paint;
+  paint();
+  return [find, list];
 }
 
 /** What the window asked the app to do since it opened. Operation names and counts only. */
@@ -233,7 +270,7 @@ function advanced() {
     answer = `${command}\n${t("advanced.running")}`;
     paint();
     let got;
-    try { got = await quiet("console", { input: command }); } catch (e) { got = t(String(e).startsWith("Another task is running") ? "advanced.busy" : "advanced.failed"); }
+    try { got = await quiet("console", { input: command }); } catch (e) { got = withCode(t(reason(e).startsWith("Another task is running") ? "advanced.busy" : "advanced.failed"), e); }
     running = false;
     answer = `${command}\n${got}`;
     if (shown.isConnected) paint(); else if (document.querySelector("#command-output")) again();

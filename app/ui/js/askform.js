@@ -1,9 +1,11 @@
 // The small form an agent docks above the chat box (ask_person). One question, 1-4 fields,
 // each drawn with the control that fits its data. Labels and options are agent output: text only.
 // Account fields (A or B) use the app's own picker: existing or new, type, then that provider's fields.
+// When the agent already knows the service, the picker opens on it.
 import { el, button, quiet, busy } from "./ui.js";
 import { accountField } from "./accountfield.js";
 import { keyInputs, secretInput } from "./keycard.js";
+import { showProblem } from "./problem.js";
 import { t } from "./strings.js";
 
 const EMAIL = /^[^@\s]+@[^@\s]+$/;
@@ -45,7 +47,7 @@ export function askForm(req, { name, onAnswer, onDismiss }) {
     if (side) {
       const slot = el("div", { className: "askgroup" }, el("small", { className: "quiet" }, t("ask.checking")));
       const c = { account: null };
-      saved.then(list => { c.account = accountField(side, list); slot.replaceChildren(c.account.view); });
+      saved.then(list => { c.account = accountField(side, list, { type: f.options?.[0] ?? "" }); slot.replaceChildren(c.account.view); });
       return { f, c, view: el("div", { className: "askfield" }, el("span", { className: "label", id }, f.label), slot) };
     }
     if (f.kind === "endpoint_keys") {
@@ -90,7 +92,7 @@ export function askForm(req, { name, onAnswer, onDismiss }) {
           lines.push(`${f.label}: ${await c.account.submit(out)}`);
         } else lines.push(`${f.label}: ${c.value()}`);
       }
-    } catch (e) { if (out.isConnected) out.textContent = e.message === "closed" ? "" : `${String(e.message ?? e)}`; return; }
+    } catch (e) { if (out.isConnected) e.message === "closed" ? out.replaceChildren() : showProblem(out, e); return; }
     out.textContent = "";
     onAnswer(`${req.question}\n${lines.join("\n")}`);
   }), { primary: true });

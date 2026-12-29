@@ -1,8 +1,12 @@
 # Current state
 
-Update this page in every PR that changes what works or what we know. Newest first. Last update: 2026-12-24.
+Update this page in every PR that changes what works or what we know. Newest first. Last update: 2026-12-29.
 
 ## Where we are
+
+28 December 2026. The security checks pass again (F-246). The keychain code uses `keyring-core` and one store per system instead of the `keyring` crate, so the vulnerable `zbus` is no longer in the lockfiles. Secrets saved by earlier versions still open. Verified with a real GNOME Keyring (`tests/keychain.sh`, and the old crate and the new code reading each other's entries), the Rust tests and `cargo deny`. Not verified: KWallet, a real Windows or macOS keychain.
+
+26 December 2026. The agent asks and suggests (F-241). `next_step` gives it the next question of a move with a ready form, and the account form opens on the service in question. `study_source` puts a finished Drive scan in numbers: biggest folders, old files, exact duplicates, other people's files. The agent has a longer brief and more of the chat. Settings has the model and how deeply it thinks, high unless changed (F-242). The usage indicator is only a circle, and its card says what the calls were for (F-243). What the agent may do has not grown: both new tools only read. Verified with the Rust tests, `tests/e2e.sh`, `tests/agent_redteam.py`, `tests/agent_conformance.py` (built-in agent) and the desktop smoke test (Chromium, mocked IPC). Not verified: a real Hermes with these tools, GPT-6.3 Astra through a ChatGPT plan, Hermes v0.21.5 with that model, the native window. Not built: the same study for storage.
 
 24 December 2026, evening. The README and the design pages say what the engine does: SwytchDrive makes Swytchcode calls, and Swytchcode decides and makes the Drive and Gmail calls through its own integration. For object storage Swytchcode allows or blocks the batch and the copy engine moves the bytes. The README opens with one move from start to finish. Three new clips show the app's real window with sample data (Chromium, mocked IPC) in 3D: a move from the chat to the check, two refused requests, and the layers. The recorded terminal run stays, folded. A new chat suggests a storage move first. Verified with `tests/docs_match.py` and the desktop smoke test. Not verified: a real bucket.
 
@@ -194,7 +198,9 @@ When you finish a batch: move its items out of the table above only once they ar
 
 21 December 2026. A Drive spec with `schedule: delta` plans, after a finished run, only new and changed files (compared by md5, or size and modified time for Google files) into the same folders in B; `swytchdrive spec` and the status panel say when the next run is due. Runs still need Start; nothing runs unattended. It rescans A each time: Drive's changes feed is not used because the Swytchcode catalog could not be checked for `changes.list` from the build machine. Raw email bodies a crashed process left on disk are removed. Verified with Rust tests, e2e and the browser suite. Not yet verified: a real delta on Drive, and whether the catalog has the changes methods (ask Swytchcode).
 
-## Error codes and the run screen (F-118, F-119)
+## Error codes and the run screen (F-118, F-119, F-244, F-245)
+
+28 December 2026. The window shows an error as a short title, what to do and a code; the original text is behind Details. The catalogue has 57 codes, now also for object storage (5xx), this computer (6xx) and E-900 for a raw error nobody has catalogued. Settings, This computer, Error codes lists them ([ERRORS.md](ERRORS.md)). Verified with the Rust tests, `tests/e2e.sh` and the desktop smoke test (Chromium, mocked IPC). Not verified: the native window, and the wording of real S3, R2, Azure and keychain errors, which the catalogue matches by words.
 
 21 December 2026. Every error in the CLI, the app and the agent's tools ends with one `E-xxx: what to do` line from one catalogue (`swytchdrive errors`, docs/ERRORS.md). Move shows speed, time left and what it waits on, and the window sends a desktop notification when a move needs an approval, finishes, pauses or stops while it is not focused. Verified with Rust tests, e2e and the browser suite with mocked IPC. Not yet verified: notifications in the native WebKitGTK window (it may need the desktop's notification service) and codes on real Swytchcode and Google errors, whose wording the catalogue matches by substring.
 

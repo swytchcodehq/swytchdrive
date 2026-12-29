@@ -1,5 +1,7 @@
 """UI regression test. From repo root run python3 tests/desktop_smoke.py with Playwright and Chromium."""
+import json
 import os
+import re
 from random import Random
 from pathlib import Path
 from shutil import which
@@ -7,6 +9,9 @@ from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright
 
 root = Path("app/ui").resolve()
+# docs/ERRORS.md has the app's own catalogue (a Rust test keeps the two the same).
+codes = [dict(zip(("code", "title", "fix"), row)) for row in re.findall(r"^\| (E-\d+) \| (.+?) \| (.+?) \|$", Path("docs/ERRORS.md").read_text(), re.M)]
+coded = lambda code, raw: f"{raw}\n{code}: {next(c['fix'] for c in codes if c['code'] == code)}"
 
 def route(request):
     file = (root / urlsplit(request.request.url).path.lstrip("/")).resolve()
@@ -22,6 +27,7 @@ with sync_playwright() as pl:
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.set_default_timeout(5000)
     page.route("**/*", route)
+    page.add_init_script(f"window.errorCodes = {json.dumps(codes)}")
     page.add_init_script("""
     window.queue = []; window.events = {};
     window.notes = [];
@@ -49,7 +55,9 @@ with sync_playwright() as pl:
       if(name==='hermes_sign_in') {window.loginRequested=true; window.hermes.signed_in='app'; return null;}
       if(name==='hermes_status') return {...window.hermes};
       // The app's settings.json, kept in sessionStorage like the chats.
+      if(name==='error_codes') return window.errorCodes;
       if(name==='app_settings') return JSON.parse(sessionStorage.getItem('settings') || '{"agent":"none","mode":"agentic","stored":false}');
+      if(name==='save_agent_model') { if(window.modelFails) throw window.modelFails; window.modelSaved=opts; if(opts.model) window.hermes.model=opts.model; if(opts.thinking) window.hermes.thinking=opts.thinking; return {}; }
       if(name==='save_shared_drives') { window.sharedDrives = opts.on; return {agent:'none',mode:'manual',shared_drives:opts.on}; }
       if(name==='save_private_names') { const cur = JSON.parse(sessionStorage.getItem('settings') || '{"agent":"none","mode":"agentic"}'); const next = {...cur, private_names: opts.on, stored: true}; sessionStorage.setItem('settings', JSON.stringify(next)); window.privateNames = opts.on; return next; }
       if(name==='save_app_settings') { const cur = JSON.parse(sessionStorage.getItem('settings') || '{"agent":"none","mode":"agentic"}'); const next = {agent: opts.agent ?? cur.agent, mode: opts.mode ?? cur.mode, stored: true}; sessionStorage.setItem('settings', JSON.stringify(next)); window.savedSettings = next; return next; }
@@ -106,6 +114,7 @@ with sync_playwright() as pl:
         window.chatArgs={...opts, history:c.messages.map(m=>[m.role,m.text])};
         window.stoppedChat = false; window.liveChat = c.id;
         const finish = reply => { if (window.stoppedChat) throw 'assistant stopped: you stopped this reply'; [d, c] = chatFor(c.id); if (!['CHECK_DRIVE','PREVIEW_COPY_ALL'].includes(reply)) c.messages.push(...(window.stepRows ?? []), {role:'assistant',text:reply,...(window.trace ? {trace:window.trace, took_ms:34000} : {})}); keep(d, c); return {chat:c.id, reply, trace:window.trace ?? [], took_ms:34000, keys_removed: sentText !== opts.text}; };
+        if(window.reply==='FAIL') { c.messages.pop(); keep(d, c); throw window.chatError; }
         if(window.reply==='LIMIT') { c.messages.pop(); keep(d, c); throw 'usage limit: the model provider refused more requests for now'; }
         if(window.reply==='HANG') return new Promise(r=>window.release=r).then(finish);
         return finish(window.reply);
@@ -257,6 +266,9 @@ with sync_playwright() as pl:
     def press(name, where=page):
         where.get_by_role("button", name=name, exact=True).click()
     popup = page.locator("dialog")
+    def shot(name):
+        if os.environ.get("SMOKE_SHOTS"):
+            page.screenshot(path=os.path.join(os.environ["SMOKE_SHOTS"], f"{name}.png"))
     visit("pairs")
     press("New pair")
     popup.get_by_label("Name").fill("Home")
@@ -320,6 +332,7 @@ with sync_playwright() as pl:
         page.evaluate("e => window.connectError = e", error)
         press("Add", popup)
         popup.get_by_text(shown, exact=False).wait_for()
+        assert ("(E-112)" in popup.inner_text()) == ("E-112" in error)
     # F-234: the workspace can be chosen right there.
     page.evaluate("window.connectError = 'No Swytchcode workspace is chosen for this account.'")
     press("Add", popup)
@@ -467,6 +480,12 @@ with sync_playwright() as pl:
     move.get_by_text("1 item is waiting for you. The rest keeps going.", exact=True).wait_for()
     assert move.get_by_role("button", name="Pause", exact=True).is_visible()
     assert page.evaluate("location.hash") == "#/console"
+    # F-245: the fix of a timeout has the words "usage limit"; the chat must not read them as one.
+    page.evaluate("e => { window.chatError = e; window.reply = 'FAIL'; }", coded("E-402", "assistant timed out: no reply in time"))
+    page.get_by_label("Message the agent").fill("status?")
+    page.get_by_label("Message the agent").press("Enter")
+    page.get_by_text("did not reply in time. It may still be working, so look at the plan before you ask again. (E-402)", exact=False).wait_for()
+    assert not page.get_by_text("Your model has reached its limit").count()
     page.evaluate("window.reply='LIMIT'")
     page.get_by_label("Message the agent").fill("status?")
     page.get_by_label("Message the agent").press("Enter")
@@ -577,15 +596,18 @@ with sync_playwright() as pl:
     page.get_by_role("button", name="Stop", exact=True).click()
     # F-189: the usage indicator is in one place, says the number in words, and warns near the limit.
     assert page.locator(".usage").count() == 1
-    page.locator(".composer .usage").get_by_text("Swytchcode 40 calls", exact=True).wait_for()
-    page.evaluate("window.usage={month:'2026-12', used:850, limit:1000, plan:'Free', here:40, reached:false}; events['agent-files'].forEach(f => f({}))")
+    # Only a circle: its numbers are in the name, the tooltip and the card.
     meter = page.locator(".composer .usage > button")
-    meter.get_by_text("Swytchcode 85%", exact=True).wait_for()
+    meter.locator("svg").wait_for()
+    assert meter.inner_text() == "" and meter.get_attribute("title") == "Swytchcode calls: 40 calls"
+    page.evaluate("window.usage={month:'2026-12', used:850, limit:1000, plan:'Free', here:40, reached:false, used_for:[['copy',30],['look',10]]}; events['agent-files'].forEach(f => f({}))")
+    page.wait_for_function("document.querySelector('.composer .usage > button').title === 'Swytchcode calls: 85%'")
     assert meter.get_attribute("aria-label") == "Swytchcode 85%, 850 of 1,000 calls this month. Show details"
     meter.click()
     pop = page.locator(".usagepop")
     pop.get_by_text("Free plan. 40 from this computer. Starts again on 1 January.", exact=True).wait_for()
     pop.get_by_text("Close to the limit.", exact=False).wait_for()
+    assert pop.locator("dl > div").all_inner_texts() == ["Copying and sharing\n30", "Scanning and checking\n10"]
     inside = pop.bounding_box()
     assert inside["x"] >= 0 and inside["y"] >= 0 and inside["y"] + inside["height"] <= meter.bounding_box()["y"], inside
     page.keyboard.press("Escape")
@@ -862,6 +884,12 @@ with sync_playwright() as pl:
     form.get_by_role("button", name="Send answer").click()
     page.wait_for_function("window.chatArgs.history.some(m=>m[1].includes('Google Drive · a2@example.org (connected)'))")
     page.evaluate("window.retry=null; import('/js/state.js').then(m=>{m.S.accounts.source=window.keptAccounts.source; m.S.accounts.dest=window.keptAccounts.dest})")
+    # The agent knows the service already: the form opens on it and leaves other services out.
+    page.evaluate("window.askReq={question:'Which Cloudflare R2 account should I copy to?',at:'t5',fields:[{id:'dest_account',label:'Destination',kind:'dest_account',options:['r2']}]}")
+    page.get_by_label("Message the agent").fill("to r2")
+    page.get_by_label("Message the agent").press("Enter")
+    page.wait_for_function("document.querySelector('.askform select')?.value === 'r2'")
+    assert not form.get_by_text("Amazon S3 · archive", exact=False).count() and form.get_by_label("Account ID").count()
     # Skip clears the form and sends nothing.
     page.evaluate("window.askReq={question:'Anything else?',at:'t3',fields:[{id:'x',label:'Note',kind:'text',options:[]}]}")
     sent = page.evaluate("window.chatArgs.history.length")
@@ -1113,6 +1141,22 @@ with sync_playwright() as pl:
     # The agent's own program: test it, forget its key, and never keep a typed key in the page.
     page.evaluate("window.hermes={...window.hermes, running:true}")
     page.evaluate(tab, "assistant")
+    # The model and how deeply it thinks are picked here, and a running agent restarts with them.
+    page.evaluate("window.hermes={...window.hermes, signed_in:'app', gemini:false, model:'gpt-6.1-sol', thinking:'high'}; window.stopped=null; import('/js/app.js').then(a=>a.go('settings',{focus:false}))")
+    setrow("Thinking").get_by_role("combobox").select_option("xhigh")
+    page.wait_for_function("window.modelSaved?.thinking === 'xhigh' && window.stopped === true")
+    page.wait_for_function("!document.querySelector('select[aria-label=Model]')?.disabled")
+    setrow("Model").get_by_role("combobox").select_option("gpt-6.3-astra")
+    page.wait_for_function("window.modelSaved?.model === 'gpt-6.3-astra' && document.querySelector('select[aria-label=Model]')?.value === 'gpt-6.3-astra'")
+    assert setrow("Thinking").get_by_role("combobox").input_value() == "xhigh"
+    # A failed save looks like every other error: the code, and the original text only in Details.
+    page.evaluate("window.modelFails='disk said no\\nE-900: Try again.'")
+    setrow("Thinking").get_by_role("combobox").select_option("low")
+    page.locator(".setbody .problem > code", has_text="E-900").wait_for()
+    assert not page.get_by_text("disk said no").is_visible()
+    page.evaluate("window.modelFails=null")
+    setrow("Thinking").get_by_role("combobox").select_option("xhigh")
+    page.wait_for_function("!document.querySelector('.setbody .problem')")
     press("Setup", setrow("Agent"))
     press("Test", setrow("Local connection"))
     page.get_by_text("The agent answered.").wait_for()
@@ -1774,6 +1818,48 @@ with sync_playwright() as pl:
     page.evaluate("window.cleanup.groups=[{id:'TR-03',folder:'Photos',review:'R3',files:[{source:'s1',dest:'d1',path:'Photos/pic1.jpg',md5:'0f'}]}]")
     assert not errors, errors
     print("PASS Move lists items and their details, Needs you takes both decisions, clean up asks for each group")
+    # F-244: an error is a title, what to do and a code. The original text waits behind Details.
+    raw = "swy exec drive.files.copy: Google returned HTTP 403: insufficientFilePermissions"
+    page.evaluate("""raw => import('/js/state.js').then(m => { m.S.running = true; window.jobRows[1].note = raw;
+      return import('/js/app.js').then(a => a.go('move')); })""", coded("E-107", raw))
+    page.evaluate("raw => events.failed.forEach(fn => fn({payload: raw}))", coded("E-107", raw))
+    stopped = page.locator("#main .problem")
+    stopped.get_by_text("Google refused access", exact=True).wait_for()
+    assert stopped.get_by_text("E-107", exact=True).is_visible() and not stopped.get_by_text(raw).is_visible()
+    shot("error-move")
+    stopped.get_by_text("Details", exact=True).click()
+    assert stopped.get_by_text(raw).is_visible()
+    shot("error-move-details")
+    page.get_by_role("button", name="Failed", exact=True).click()
+    page.locator("#ledger").get_by_text("Google refused access (E-107)", exact=True).wait_for()
+    page.locator("#ledger").get_by_role("button", name="plan <b>x.docx").click()
+    assert popup.get_by_text("E-107", exact=True).is_visible() and not popup.get_by_text(raw).is_visible()
+    page.keyboard.press("Escape")
+    # A toast has the same parts and stays while its details are open. A plain message is only itself.
+    page.evaluate("e => import('/js/ui.js').then(u => import('/js/problem.js').then(p => u.say(p.problem(e), true)))", coded("E-900", "reading job.db: <b>invalid</b> type"))
+    toast = page.locator("#live")
+    toast.get_by_text("Unexpected error", exact=True).wait_for()
+    assert not toast.get_by_text("invalid", exact=False).is_visible()
+    toast.get_by_text("Details", exact=True).click()
+    assert toast.locator("pre").inner_text() == "reading job.db: <b>invalid</b> type"
+    page.wait_for_timeout(6300)
+    assert toast.locator("pre").is_visible()
+    page.evaluate("import('/js/ui.js').then(u => import('/js/problem.js').then(p => u.say(p.problem('region is required for this provider'), true)))")
+    assert toast.inner_text() == "Region is required for this provider" and not toast.locator("details").count()
+    # Every code is listed in Settings, and can be found by number or word.
+    page.evaluate(tab, "device")
+    press("View", setrow("Error codes"))
+    listed = page.locator("#main tbody tr")
+    listed.first.wait_for()
+    assert "`" not in page.locator("#main tbody").inner_text()
+    assert listed.count() == len(codes) >= 57
+    shot("error-codes")
+    page.get_by_label("Find a code or a word").fill("e-204")
+    assert listed.count() == 1 and "Not enough space" in listed.first.inner_text()
+    page.get_by_label("Find a code or a word").fill("nothing like this")
+    page.get_by_text("No code matches.", exact=True).wait_for()
+    assert not errors, errors
+    print("PASS errors: title, fix and code first, original text behind Details, the list in Settings")
     # UX-8: axe-core (pinned in tests/vendor) checks WCAG 2.2 A and AA on every screen, in the
     # Agentic and Manual views, at 1280 px and at 640 px (what 200% zoom gives a 1280 px window),
     # and on the shortcuts dialog. Any violation fails the run.
@@ -1793,6 +1879,10 @@ with sync_playwright() as pl:
                 page.evaluate(f"import('/js/app.js').then(a => a.go('{screen}'))")
                 page.locator("#main h1").first.wait_for()
                 found += a11y(f"{screen} {view} {width}px")
+            page.evaluate(tab, "device")
+            press("View", setrow("Error codes"))
+            page.locator("#main tbody tr").first.wait_for()
+            found += a11y(f"error codes {view} {width}px")
     page.set_viewport_size({"width": 1280, "height": 800})
     page.locator("#main").focus()
     page.keyboard.press("?")
